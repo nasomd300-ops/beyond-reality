@@ -1,0 +1,120 @@
+name: Render Episode 001
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preview = 7 test pictures (about 10 min). full = the final MP4 (about 30-60 min)"
+        type: choice
+        options: [preview, full]
+        default: preview
+  push:
+    paths: ["beyond-reality-ep001.zip"]
+
+jobs:
+  audio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o beyond-reality-ep001.zip
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-montserrat
+      - run: pip install numpy scipy pillow
+      - run: |
+          python3 pipeline/make_voice.py --engine manual
+          python3 pipeline/timing.py
+          python3 pipeline/audio.py
+        working-directory: br
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-pack
+          path: |
+            br/build/audio_mix.wav
+            br/build/subtitles.ass
+            br/build/subtitles.srt
+            br/build/voice_meta.json
+
+  stills:
+    if: ${{ (github.event.inputs.mode || 'preview') == 'preview' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o beyond-reality-ep001.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install engine (three.js r160)
+        working-directory: br
+        run: |
+          npm install --no-audit --no-fund
+          npm install three@0.160.0 --no-save --no-audit --no-fund
+          cp node_modules/three/build/three.module.js vendor/three_module.js
+      - name: Render 7 test frames (one per scene)
+        working-directory: br
+        run: node render.mjs --gl software --stills 60,240,420,660,840,990,1150 --outdir build/stills
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-stills
+          path: br/build/stills/*.png
+
+  render:
+    if: ${{ (github.event.inputs.mode || 'preview') == 'full' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o beyond-reality-ep001.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install engine (three.js r160)
+        working-directory: br
+        run: |
+          npm install --no-audit --no-fund
+          npm install three@0.160.0 --no-save --no-audit --no-fund
+          cp node_modules/three/build/three.module.js vendor/three_module.js
+      - name: Render 100 frames
+        working-directory: br
+        run: |
+          S=$(( ${{ matrix.part }} * 100 ))
+          N=$(printf "%02d" ${{ matrix.part }})
+          node render.mjs --gl software --from $S --to $((S+100)) --out build/part_$N.mp4 || [ $? -eq 2 ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: br/build/part_*.mp4
+
+  assemble:
+    needs: [audio, render]
+    if: ${{ needs.audio.result == 'success' && needs.render.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o beyond-reality-ep001.zip
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-montserrat
+      - run: pip install numpy scipy pillow
+      - uses: actions/download-artifact@v4
+        with: { name: audio-pack, path: br/build }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "part-*", path: br/build/parts, merge-multiple: true }
+      - name: Join the 12 parts, add subtitles + audio, verify
+        working-directory: br
+        run: |
+          cd build/parts && for f in $(ls part_*.mp4 | sort -V); do echo "file '$f'"; done > list.txt && cd ../..
+          ffmpeg -y -v error -f concat -safe 0 -i build/parts/list.txt -c copy build/video_silent.mp4
+          ./finish.sh 2>&1 | tee build/verify.txt || true
+          python3 pipeline/thumbnail.py || true
+          cat build/verify.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Beyond_Reality_Episode_001
+          path: |
+            br/output/Beyond_Reality_Episode_001.mp4
+            br/output/thumbnail.jpg
+            br/output/contact_sheet.jpg
+            br/build/verify.txt
